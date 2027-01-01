@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
 )
 
@@ -35,7 +37,14 @@ type Config struct {
 	ScanInterval time.Duration
 	ScanTimeout  time.Duration
 	ScanWorkers  int
+
+	Funnel        bool
+	TLSPass       bool
+	ProxyProtocol bool
 }
+
+// Diisi dari --proxy-protocol: kirim header PROXY v1 ke target.
+var sendProxyProtocol bool
 
 type dialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 type listenFunc func(addr string) (net.Listener, error)
@@ -57,7 +66,27 @@ func main() {
 	flag.DurationVar(&cfg.ScanInterval, "scan-interval", 10*time.Second, "mode otomatis: jeda antar scan")
 	flag.DurationVar(&cfg.ScanTimeout, "scan-timeout", 700*time.Millisecond, "mode otomatis: timeout cek tiap port")
 	flag.IntVar(&cfg.ScanWorkers, "scan-workers", 512, "mode otomatis: jumlah cek port paralel")
+	flag.BoolVar(&cfg.Funnel, "funnel", false, "tunnel: buka ke internet publik lewat Tailscale Funnel (port 443, 8443, 10000)")
+	flag.BoolVar(&cfg.TLSPass, "tls-passthrough", false, "funnel: TLS tidak diputus di TSRelay, diteruskan mentah ke target")
+	flag.BoolVar(&cfg.ProxyProtocol, "proxy-protocol", false, "funnel: kirim IP asli pengunjung ke target (PROXY protocol v1)")
 	flag.Parse()
+
+	// --funnel tanpa --listen: pakai :443
+	if cfg.Funnel {
+		listenSet := false
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "listen" {
+				listenSet = true
+			}
+		})
+		if !listenSet {
+			cfg.Listen = ":443"
+		}
+	}
+	if (cfg.TLSPass || cfg.ProxyProtocol) && !cfg.Funnel {
+		log.Fatal("--tls-passthrough dan --proxy-protocol butuh --funnel")
+	}
+	sendProxyProtocol = cfg.ProxyProtocol
 
 	if cfg.Mode != "tunnel" && cfg.Mode != "target" {
 		log.Fatal("--mode harus tunnel atau target")
@@ -87,6 +116,20 @@ func main() {
 		ports, err = parsePorts(spec)
 		if err != nil {
 			log.Fatalf("--listen tidak valid: %v", err)
+		}
+	}
+
+	if cfg.Funnel {
+		if cfg.Mode != "tunnel" {
+			log.Fatal("--funnel hanya untuk --mode tunnel")
+		}
+		if auto || listenHost != "" {
+			log.Fatal("--funnel butuh --listen port saja, mis. :443")
+		}
+		for _, p := range ports {
+			if p != 443 && p != 8443 && p != 10000 {
+				log.Fatalf("--funnel hanya mendukung port 443, 8443, 10000 (bukan %d)", p)
+			}
 		}
 	}
 
@@ -193,8 +236,23 @@ func main() {
 		log.Printf("Listen   : %s", describeListen(listenHost, ports))
 		log.Printf("Target   : %s", describeTarget(targetHost, targetPort))
 	}
+	if cfg.Funnel {
+		for _, d := range srv.CertDomains() {
+			for _, p := range ports {
+				log.Printf("Funnel   : https://%s", strings.TrimSuffix(net.JoinHostPort(d, strconv.Itoa(p)), ":443"))
+			}
+		}
+		log.Printf("TLS      : passthrough=%t proxy-protocol=%t", cfg.TLSPass, cfg.ProxyProtocol)
+	}
 	log.Printf("State    : %s", cfg.StateDir)
 	log.Printf("=================================")
+
+	// Passthrough: target yang memutus TLS, jadi butuh sertifikat *.ts.net milik node ini.
+	if cfg.TLSPass {
+		if err := exportCerts(srv, cfg.StateDir); err != nil {
+			log.Fatalf("gagal ambil sertifikat: %v", err)
+		}
+	}
 
 	var (
 		listen listenFunc
@@ -205,6 +263,15 @@ func main() {
 		listen = func(addr string) (net.Listener, error) { return srv.Listen("tcp", addr) }
 		d := &net.Dialer{}
 		dial = d.DialContext
+		if cfg.Funnel {
+			listen = func(addr string) (net.Listener, error) {
+				ln, err := srv.ListenFunnel("tcp", addr)
+				if err != nil {
+					return nil, err
+				}
+				return &funnelListener{Listener: ln, passthrough: cfg.TLSPass}, nil
+			}
+		}
 	} else {
 		// Lokal:port -> target (lewat Tailnet)
 		listen = func(addr string) (net.Listener, error) { return net.Listen("tcp", addr) }
@@ -646,6 +713,13 @@ func handleConnection(client net.Conn, dial dialFunc, target string) {
 	}
 	defer targetConn.Close()
 
+	if sendProxyProtocol {
+		if err := writeProxyHeader(targetConn, client); err != nil {
+			log.Printf("gagal kirim PROXY header ke %s: %v", target, err)
+			return
+		}
+	}
+
 	proxy(client, targetConn)
 }
 
@@ -669,4 +743,99 @@ func proxy(a, b net.Conn) {
 	go pipe(a, b)
 
 	wg.Wait()
+}
+
+// ---------------------------------------------------------------------------
+// Funnel
+// ---------------------------------------------------------------------------
+
+type funnelListener struct {
+	net.Listener
+	passthrough bool
+}
+
+func (l *funnelListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	fc := &funnelConn{Conn: c}
+
+	// ListenFunnel membungkus koneksi dengan TLS. Handshake belum jalan saat Accept,
+	// jadi NetConn() masih memegang ClientHello utuh.
+	raw := c
+	if tc, ok := c.(*tls.Conn); ok {
+		raw = tc.NetConn()
+	}
+	if f, ok := raw.(*ipn.FunnelConn); ok {
+		fc.src = net.TCPAddrFromAddrPort(f.Src) // IP asli pengunjung
+		raw = f.Conn
+	}
+	if l.passthrough {
+		fc.Conn = raw
+	}
+	return fc, nil
+}
+
+type funnelConn struct {
+	net.Conn
+	src net.Addr
+}
+
+func (c *funnelConn) RemoteAddr() net.Addr {
+	if c.src != nil {
+		return c.src
+	}
+	return c.Conn.RemoteAddr()
+}
+
+func (c *funnelConn) CloseWrite() error {
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
+}
+
+// writeProxyHeader menulis header PROXY protocol v1 sebelum data pertama.
+func writeProxyHeader(w io.Writer, client net.Conn) error {
+	addr, ok := client.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		_, err := io.WriteString(w, "PROXY UNKNOWN\r\n")
+		return err
+	}
+	family, src, dst := "TCP4", addr.IP.To4(), "127.0.0.1"
+	if src == nil {
+		family, src, dst = "TCP6", addr.IP.To16(), "::1"
+	}
+	_, err := fmt.Fprintf(w, "PROXY %s %s %s %d 443\r\n", family, src, dst, addr.Port)
+	return err
+}
+
+// exportCerts menyimpan sertifikat dan key node ke state dir untuk dipakai target.
+func exportCerts(srv *tsnet.Server, dir string) error {
+	lc, err := srv.LocalClient()
+	if err != nil {
+		return err
+	}
+	domains := srv.CertDomains()
+	if len(domains) == 0 {
+		return errors.New("HTTPS belum diaktifkan di admin console Tailscale")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	for _, d := range domains {
+		crt, key, err := lc.CertPair(ctx, d)
+		if err != nil {
+			return err
+		}
+		crtPath, keyPath := filepath.Join(dir, d+".crt"), filepath.Join(dir, d+".key")
+		if err := os.WriteFile(crtPath, crt, 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(keyPath, key, 0o600); err != nil {
+			return err
+		}
+		log.Printf("Cert     : CERT=%s KEY=%s", crtPath, keyPath)
+	}
+	return nil
 }
