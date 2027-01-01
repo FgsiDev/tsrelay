@@ -125,6 +125,50 @@ Cara kerja dan batasan:
 - `--target` tidak boleh memakai port di mode otomatis.
 - Di mode `tunnel` (VPS), mode otomatis memantau `127.0.0.1` dan membuka tiap port yang terbuka itu ke seluruh Tailnet. Pastikan itu memang yang kamu mau.
 
+## Funnel (akses publik tanpa IP publik)
+
+`--funnel` membuka service ke seluruh internet lewat [Tailscale Funnel](https://tailscale.com/docs/features/tailscale-funnel). Cocok untuk VPS NAT: pengunjung cukup membuka `https://tsrelay.tailxxxx.ts.net` di browser, tanpa install Tailscale.
+
+```
+Browser ──► Funnel Tailscale ──► TSRelay (--mode tunnel --funnel) ──► 127.0.0.1:3000
+```
+
+Syarat di admin console Tailscale:
+
+1. MagicDNS dan HTTPS Certificates aktif.
+2. Node diberi izin Funnel di Access controls:
+
+```json
+"nodeAttrs": [
+  { "target": ["autogroup:member"], "attr": ["funnel"] }
+]
+```
+
+Kalau auth key memakai tag, ganti `target` dengan tag tersebut.
+
+**Web HTTP biasa** (TLS diurus TSRelay):
+
+```bash
+./tsrelay --mode tunnel --funnel --target 127.0.0.1:3000
+```
+
+**TLS diteruskan mentah** (target yang memutus TLS, mis. untuk membaca fingerprint TLS):
+
+```bash
+./tsrelay --mode tunnel --funnel --tls-passthrough --proxy-protocol --target 127.0.0.1:8443
+```
+
+Di mode passthrough, sertifikat dan key node disimpan di `--state-dir` dan path-nya dicetak di log (`Cert : CERT=... KEY=...`). Pakai file itu di server target. Untuk memperbaruinya, restart TSRelay lalu restart server target secara berkala.
+
+`--proxy-protocol` mengirim header PROXY v1 berisi IP asli pengunjung sebelum data pertama. Target **harus** bisa membaca header ini, kalau tidak koneksi akan dianggap rusak. Bind target ke `127.0.0.1` supaya header tidak bisa dipalsukan dari luar.
+
+Batasan:
+
+- Port publik hanya 443 (default), 8443, atau 10000, mis. `--listen :8443`.
+- Hanya untuk `--mode tunnel`. Tidak bisa digabung dengan mode otomatis atau `--listen` berisi IP.
+- Domain hanya `*.ts.net`, dan ada batas bandwidth dari Tailscale.
+- Port Funnel juga bisa diakses dari Tailnet.
+
 ## Flag
 
 | Flag | Default | Keterangan |
@@ -140,6 +184,9 @@ Cara kerja dan batasan:
 | `--auth-key` | `$TS_AUTHKEY` | Auth key Tailscale. Hanya wajib saat login pertama |
 | `--state-dir` | `~/.tsrelay` | Lokasi identitas node (node key) |
 | `--ephemeral` | `false` | Node otomatis hilang dari dashboard saat offline |
+| `--funnel` | `false` | Mode `tunnel`: buka ke internet publik. `--listen` default jadi `:443` |
+| `--tls-passthrough` | `false` | Butuh `--funnel`: TLS diteruskan mentah ke target |
+| `--proxy-protocol` | `false` | Butuh `--funnel`: kirim IP asli pengunjung (PROXY v1) |
 
 ## Identitas node (supaya tidak muncul machine baru)
 
@@ -155,7 +202,7 @@ TSRelay mendaftar sebagai satu node Tailscale. Identitasnya disimpan di `--state
 ## Keamanan
 
 - `--listen :3982` membuka port ke semua interface. Kalau hanya perlu diakses dari perangkat itu sendiri, pakai `--listen 127.0.0.1:3982`. Hal yang sama berlaku untuk mode multi-port: `127.0.0.1:2222,8080`.
-- Di mode `tunnel`, port hanya terbuka di Tailnet, bukan di IP publik VPS.
+- Di mode `tunnel`, port hanya terbuka di Tailnet, bukan di IP publik VPS. Pengecualiannya `--funnel`: service jadi **publik**, jadi pastikan service itu punya autentikasi atau perlindungan sendiri.
 - Jangan commit auth key ke repo. Simpan di environment variable.
 
 ## Menjalankan di background
@@ -217,6 +264,7 @@ Workflow ada di `.github/workflows/release.yml`.
 | Masalah | Penyebab dan solusi |
 |---------|---------------------|
 | Muncul machine baru di dashboard | State hilang atau berpindah folder. Pakai `--state-dir` tetap (default `~/.tsrelay`) |
+| `--funnel` gagal dibuka | HTTPS atau izin `funnel` belum aktif di admin console. Lihat bagian Funnel |
 | `Duplicate node key` | State yang sama dipakai di lebih dari satu perangkat. Hapus node di dashboard, hapus `~/.tsrelay`, login ulang per perangkat |
 | `state dir ... sedang dipakai instance lain` | Masih ada proses tsrelay yang jalan. `pkill tsrelay` lalu coba lagi |
 | `TS_AUTHKEY belum diisi` | Login pertama butuh auth key. `export TS_AUTHKEY=...` |
